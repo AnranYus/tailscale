@@ -130,19 +130,10 @@ func (c sysConn) Close() error {
 	return nil
 }
 
-// CloseRead implements [nettype.HalfCloser], allowing the underlying Conn
-// to be half-closed if possible. Otherwise, this is a no-op.
-func (c sysConn) CloseRead() error {
-	if hc, ok := c.Conn.(nettype.HalfCloser); ok {
-		return hc.CloseRead()
-	}
-	return nil
-}
-
-// CloseWrite implements [nettype.HalfCloser], allowing the underlying Conn
+// CloseWrite implements [nettype.TCPWriteCloser], allowing the underlying Conn
 // to be half-closed if possible. Otherwise, this is a no-op.
 func (c sysConn) CloseWrite() error {
-	if hc, ok := c.Conn.(nettype.HalfCloser); ok {
+	if hc, ok := c.Conn.(nettype.TCPWriteCloser); ok {
 		return hc.CloseWrite()
 	}
 	return nil
@@ -655,6 +646,11 @@ func (d *Dialer) dialOneUser(ctx context.Context, network string, ipp netip.Addr
 
 	if routes := d.routes.Load(); routes != nil {
 		if isTailscaleRoute, _ := routes.Lookup(ipp.Addr()); isTailscaleRoute {
+			// This is a check to prevent userspace mode
+			// from dialing via the host's default route.
+			if d.UseNetstackForIP != nil {
+				return nil, fmt.Errorf("no tailnet peer for %v; refusing to dial it from the local network", ipp.Addr())
+			}
 			return d.getPeerDialer().DialContext(ctx, network, ipp.String())
 		}
 
