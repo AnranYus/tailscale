@@ -47,7 +47,24 @@ import (
 	"tailscale.com/tstime"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/clientmetric"
 )
+
+var (
+	metricConnectTLSPQ      = clientmetric.NewCounter("derphttp_connect_tls_pq")
+	metricConnectTLSClassic = clientmetric.NewCounter("derphttp_connect_tls_classic")
+)
+
+func recordConnectTLSMetric(tlsState *tls.ConnectionState) {
+	if tlsState == nil {
+		return
+	}
+	if tlsdial.IsPQCurve(tlsState.CurveID) {
+		metricConnectTLSPQ.Add(1)
+	} else {
+		metricConnectTLSClassic.Add(1)
+	}
+}
 
 // Client is a DERP-over-HTTP client.
 //
@@ -349,7 +366,7 @@ func (e upgradeError) Error() string { return e.err.Error() }
 func (e upgradeError) Unwrap() error { return e.err }
 
 // dialWebsocketFunc is non-nil (set by websocket.go's init) when compiled in.
-var dialWebsocketFunc func(ctx context.Context, urlStr string) (net.Conn, error)
+var dialWebsocketFunc func(ctx context.Context, urlStr string) (net.Conn, *tls.ConnectionState, error)
 
 func useWebsockets() bool {
 	if !canWebsockets {
@@ -464,7 +481,7 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 			urlStr = c.urlString(reg.Nodes[0])
 		}
 		c.logf("%s: connecting websocket to %v", caller, urlStr)
-		conn, err := dialWebsocketFunc(ctx, urlStr)
+		conn, wsTLSState, err := dialWebsocketFunc(ctx, urlStr)
 		if err != nil {
 			c.logf("%s: websocket to %v error: %v", caller, urlStr, err)
 			return nil, 0, err
@@ -488,7 +505,9 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		c.serverPubKey = derpClient.ServerPublicKey()
 		c.client = derpClient
 		c.netConn = conn
+		c.tlsState = wsTLSState
 		c.connGen++
+		recordConnectTLSMetric(wsTLSState)
 		return c.client, c.connGen, nil
 	case c.url != nil:
 		c.logf("%s: connecting to %v", caller, c.url)
@@ -659,6 +678,7 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 	c.netConn = tcpConn
 	c.tlsState = tlsState
 	c.connGen++
+	recordConnectTLSMetric(tlsState)
 
 	localAddr, _ := c.client.LocalAddr()
 	c.atomicState.Store(ConnectedState{
@@ -668,12 +688,18 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 	return c.client, c.connGen, nil
 }
 
-// SetURLDialer sets the dialer to use for dialing URLs.
-// This dialer is only use for clients created with NewClient, not NewRegionClient.
-// If unset or nil, the default dialer is used.
+// SetURLDialer sets the dialer to use for the client's TCP connections to
+// the DERP server, in place of the default dialer. If unset or nil, the
+// default dialer is used.
+//
+// For clients created with NewClient, it dials the URL's host and port.
+// For clients created with NewRegionClient, it dials each node's address
+// and port (an IP from the DERP map if set, else the node's hostname),
+// and HTTP proxies from the environment are not used.
 //
 // The primary use for this is the derper mesh mode to connect to each
-// other over a VPC network.
+// other over a VPC network. Tests also use it to run DERP over an
+// in-memory network.
 func (c *Client) SetURLDialer(dialer netx.DialFunc) {
 	c.dialer = dialer
 }
@@ -757,6 +783,8 @@ func (c *Client) tlsClient(nc net.Conn, node *tailcfg.DERPNode) *tls.Conn {
 // DERP nodes for a region are tried in sequence according to their order
 // in the DERP map. TLS is initiated on the first node where a socket is
 // established.
+//
+// On error, the dialed connection is closed.
 func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tlsConn *tls.Conn, connClose io.Closer, node *tailcfg.DERPNode, err error) {
 	tcpConn, node, err := c.dialRegion(ctx, reg)
 	if err != nil {
@@ -775,17 +803,24 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 	}()
 	err = tlsConn.Handshake()
 	if err != nil {
+		tcpConn.Close()
 		return nil, nil, nil, err
 	}
 	select {
 	case done <- true:
 		return tlsConn, tcpConn, node, nil
 	case <-ctx.Done():
+		// The goroutine above may exit via done (closed on return) without
+		// closing tcpConn, so close it here too.
+		tcpConn.Close()
 		return nil, nil, nil, ctx.Err()
 	}
 }
 
 func (c *Client) dialContext(ctx context.Context, proto, addr string) (net.Conn, error) {
+	if c.dialer != nil {
+		return c.dialer(ctx, proto, addr)
+	}
 	return netns.NewDialer(c.logf, c.netMon).DialContext(ctx, proto, addr)
 }
 
@@ -819,7 +854,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			Path:   "/", // unused
 		},
 	}
-	if buildfeatures.HasUseProxy {
+	if buildfeatures.HasUseProxy && c.dialer == nil {
 		if proxyFromEnv, ok := feature.HookProxyFromEnvironment.GetOk(); ok {
 			if proxyURL, err := proxyFromEnv(proxyReq); err == nil && proxyURL != nil {
 				return c.dialNodeUsingProxy(ctx, n, proxyURL)
