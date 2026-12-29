@@ -18,6 +18,7 @@ import (
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/nettype"
@@ -170,6 +171,8 @@ type simNATRouter struct {
 	poolLo   uint16
 	poolHi   uint16
 
+	localPorts uint16 // number of local ports handed out by ListenPacket
+
 	// localPort -> socket
 	sockets map[uint16]*simUDPConn
 	// Cone mode: localPort -> pubPort
@@ -321,10 +324,10 @@ func (r *simNATRouter) ListenPacket(ctx context.Context, network, address string
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	port := uint16(40000 + len(r.sockets))
-	for r.sockets[port] != nil {
-		port++
-	}
+	// Never hand out a local port twice: a new socket on the port of a closed
+	// one would inherit its NAT mappings.
+	port := 40000 + r.localPorts
+	r.localPorts++
 	c := &simUDPConn{
 		router:    r,
 		localAddr: netip.AddrPortFrom(r.lanIP, port),
@@ -436,7 +439,15 @@ func (simTimeoutErr) Temporary() bool { return true }
 
 var _ nettype.PacketConn = (*simUDPConn)(nil)
 
-func runEnhancedPunchNATScenario(t *testing.T, modeA simNATMode, natTypeA disco.NATType, stepA uint16, modeB simNATMode, natTypeB disco.NATType, stepB uint16, poolSize uint16) {
+// punchScenario is a pair of nodes that runEnhancedPunchNATScenario has
+// connected directly through their simulated NATs.
+type punchScenario struct {
+	msA, msB *magicStack
+	epA, epB *endpoint // epA is A's endpoint for peer B, and vice versa
+	sendAtoB func()    // sends one packet through the tunnel, draining both TUNs
+}
+
+func runEnhancedPunchNATScenario(t *testing.T, modeA simNATMode, natTypeA disco.NATType, stepA uint16, modeB simNATMode, natTypeB disco.NATType, stepB uint16, poolSize uint16) *punchScenario {
 	t.Helper()
 
 	tstest.Replace(t, &enhancedPunchInitialDelay, 150*time.Millisecond)
@@ -671,6 +682,29 @@ func runEnhancedPunchNATScenario(t *testing.T, modeA simNATMode, natTypeA disco.
 	if !gotDirectA || !gotDirectB {
 		t.Fatalf("expected direct IPv4 WireGuard packets after punch handover: gotDirectA=%v gotDirectB=%v", gotDirectA, gotDirectB)
 	}
+
+	epA, okA := msA.conn.peerMap.endpointForNodeKey(msB.privateKey.Public())
+	epB, okB := msB.conn.peerMap.endpointForNodeKey(msA.privateKey.Public())
+	if !okA || !okB {
+		t.Fatalf("missing endpoints: okA=%v okB=%v", okA, okB)
+	}
+	return &punchScenario{
+		msA: msA,
+		msB: msB,
+		epA: epA,
+		epB: epB,
+		sendAtoB: func() {
+			msA.tun.Outbound <- sendPingPacket(ipA, ipB)
+			for {
+				select {
+				case <-msA.tun.Inbound:
+				case <-msB.tun.Inbound:
+				default:
+					return
+				}
+			}
+		},
+	}
 }
 
 func TestEnhancedPunchRandomSymmetricToPortRestrictedCone(t *testing.T) {
@@ -688,4 +722,92 @@ func TestEnhancedPunchBothLinearSymmetric(t *testing.T) {
 func TestEnhancedPunchBothPBASymmetric(t *testing.T) {
 	// Simulates two ISP CGNAT NAT4 gateways using 512-port PBA blocks (RFC 6888).
 	runEnhancedPunchNATScenario(t, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, 512)
+}
+
+// TestEnhancedPunchRecoversAfterRebind verifies that when the symmetric side
+// rebinds, losing its adopted socket, its first offer is answered even though
+// the cone side still trusts the old path.
+func TestEnhancedPunchRecoversAfterRebind(t *testing.T) {
+	s := runEnhancedPunchNATScenario(t, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, simNATPortRestrictedCone, disco.NATCone, 1, 4096)
+
+	// Age the path. A's CallMeMaybe never lists the address that was punched, so
+	// the first one after the punch makes B drop that address, and A's next ping
+	// adds it back as an ordinary candidate. From then on the CallMeMaybe that A
+	// sends when it rebinds no longer makes B give up the old path.
+	s.epB.mu.Lock()
+	oldAddrB := s.epB.bestAddr.epAddr
+	delete(s.epB.isCallMeMaybeEP, oldAddrB.ap)
+	s.epB.mu.Unlock()
+
+	s.msA.conn.Rebind()
+
+	// B last heard from A a heartbeat ago and, left to itself, would go on
+	// trusting the old path for longer than this test runs. Also pretend that
+	// it initiated a punch recently, to check that success clears that.
+	s.epB.mu.Lock()
+	s.epB.bestAddrAt = mono.Now().Add(-heartbeatInterval)
+	s.epB.trustBestAddrUntil = mono.Now().Add(time.Hour)
+	s.epB.lastEnhancedPunch = mono.Now()
+	s.epB.mu.Unlock()
+
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		s.sendAtoB()
+		s.epA.mu.Lock()
+		directA := s.epA.bestAddr.isDirect() // Rebind cleared it
+		s.epA.mu.Unlock()
+		s.epB.mu.Lock()
+		addrB := s.epB.bestAddr
+		s.epB.mu.Unlock()
+		if !directA || !addrB.isDirect() || addrB.epAddr == oldAddrB {
+			return fmt.Errorf("not direct over a new path yet: directA=%v addrB=%v (old %v)", directA, addrB.epAddr, oldAddrB)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, ep := range map[string]*endpoint{"A": s.epA, "B": s.epB} {
+		ep.mu.Lock()
+		last := ep.lastEnhancedPunch
+		ep.mu.Unlock()
+		if !last.IsZero() {
+			t.Errorf("node %s: cooldown still running after a successful punch", name)
+		}
+	}
+}
+
+// TestPunchOfferKeepsFreshDirectPath verifies that an offer that crossed with
+// the path coming up doesn't tear that path down again.
+func TestPunchOfferKeepsFreshDirectPath(t *testing.T) {
+	s := runEnhancedPunchNATScenario(t, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, simNATPortRestrictedCone, disco.NATCone, 1, 4096)
+
+	now := mono.Now()
+	trustUntil := now.Add(time.Hour)
+	s.epB.mu.Lock()
+	addr := s.epB.bestAddr.epAddr
+	s.epB.bestAddrAt = now
+	s.epB.trustBestAddrUntil = trustUntil
+	s.epB.mu.Unlock()
+
+	pm := s.msB.conn.punchMgr
+	id := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	pm.handlePunchOffer(s.epB, s.msA.conn.DiscoPublicKey(), &disco.PunchOffer{
+		PunchID:    id,
+		NATType:    disco.NATRandomSymmetric,
+		Stage:      2,
+		NumSockets: 150,
+		PublicAddr: netip.MustParseAddrPort("203.0.113.10:30000"),
+	})
+
+	pm.mu.Lock()
+	_, started := pm.byID[id]
+	pm.mu.Unlock()
+	if started {
+		t.Error("offer started a punch session despite a fresh direct path")
+	}
+	s.epB.mu.Lock()
+	defer s.epB.mu.Unlock()
+	if s.epB.bestAddr.epAddr != addr || s.epB.trustBestAddrUntil.Before(now) {
+		t.Errorf("fresh path no longer trusted: addr %v (was %v), trusted until %v", s.epB.bestAddr.epAddr, addr, s.epB.trustBestAddrUntil)
+	}
 }

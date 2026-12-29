@@ -77,6 +77,13 @@ const (
 	punchNATCacheTTL           = 2 * time.Minute
 	punchFirewallCooldown      = 5 * time.Minute
 
+	// punchOfferRaceWindow is how recently our direct path must have been
+	// confirmed for an inbound PunchOffer to be put down to the peer having
+	// sent it just before that path came up. Peers only send offers after
+	// going without a direct path for enhancedPunchInitialDelay, so this must
+	// be shorter than that and longer than a DERP round trip.
+	punchOfferRaceWindow = 2 * time.Second
+
 	receivePunchName = "ReceivePunch"
 )
 
@@ -574,9 +581,20 @@ func (pm *punchManager) handlePunchOffer(ep *endpoint, peerDisco key.DiscoPublic
 		return
 	}
 
+	now := mono.Now()
 	ep.mu.Lock()
 	derpAddr := ep.derpAddr
-	alreadyDirect := ep.bestAddr.isDirect() && mono.Now().Before(ep.trustBestAddrUntil)
+	alreadyDirect := ep.bestAddr.isDirect() && now.Before(ep.trustBestAddrUntil)
+	if alreadyDirect && !m.IsReply && now.Sub(ep.bestAddrAt) >= punchOfferRaceWindow {
+		// The peer has lost the path that we still trust, typically because
+		// it rebound its sockets. Ignoring the offer would cost the peer a
+		// full enhancedPunchCooldown, and until our trust expires we'd keep
+		// sending into a dead NAT mapping. Stop trusting the path, so that
+		// traffic is mirrored over DERP, but keep bestAddr: if the path does
+		// still work, the next pong restores it.
+		ep.trustBestAddrUntil = 0
+		alreadyDirect = false
+	}
 	ep.mu.Unlock()
 	if alreadyDirect {
 		return
@@ -1185,6 +1203,7 @@ func (pm *punchManager) promoteDirectEndpointLocked(ep *endpoint, remote netip.A
 	ep.bestAddrAt = now
 	ep.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 	ep.firstDirectFailAt = 0
+	ep.lastEnhancedPunch = 0 // the cooldown only paces failed attempts
 
 	// Fire a regular disco.Ping so RTT, MTU, and heartbeat state converge cleanly.
 	ep.startDiscoPingLocked(ea, now, pingDiscovery, 0, nil)
@@ -1455,6 +1474,7 @@ func (de *endpoint) adoptPunchConn(conn nettype.PacketConn, remote netip.AddrPor
 	de.bestAddrAt = now
 	de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 	de.firstDirectFailAt = 0
+	de.lastEnhancedPunch = 0 // the cooldown only paces failed attempts
 
 	// Fire a regular disco.Ping through the adopted socket to confirm RTT and
 	// engage standard heartbeat keepalives.
