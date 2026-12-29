@@ -65,17 +65,23 @@ var (
 )
 
 const (
-	defaultPunchSockets       = 150
-	defaultLinearPunchSockets = 16
-	defaultBothLinearSockets  = 32
-	defaultPunchProbes        = 1200
-	defaultPunchPPS           = 300
+	defaultPunchSockets      = 150
+	defaultBothLinearSockets = 32
+	defaultPunchProbes       = 1200
+	defaultPunchPPS          = 300
 
 	punchLinearStageDuration   = 2 * time.Second
 	punchBirthdayStageDuration = 5 * time.Second
 	punchOfferTimeout          = 3 * time.Second
 	punchNATCacheTTL           = 2 * time.Minute
 	punchFirewallCooldown      = 5 * time.Minute
+
+	// punchOfferRaceWindow is how recently our direct path must have been
+	// confirmed for an inbound PunchOffer to be put down to the peer having
+	// sent it just before that path came up. Peers only send offers after
+	// going without a direct path for enhancedPunchInitialDelay, so this must
+	// be shorter than that and longer than a DERP round trip.
+	punchOfferRaceWindow = 2 * time.Second
 
 	receivePunchName = "ReceivePunch"
 )
@@ -161,7 +167,11 @@ type natProfile struct {
 
 // classifyNATSamples classifies IPv4 NAT mapping behavior into 3 tiers:
 // Cone, LinearSymmetric (with port step delta), or RandomSymmetric.
-func classifyNATSamples(samples []netip.AddrPort, mappingVaries opt.Bool) (natType disco.NATType, base netip.AddrPort, delta int16) {
+//
+// inOrder reports whether samples are in the order in which the NAT allocated
+// them. If so, delta is signed and base is the latest sample, because some NATs
+// count down. Otherwise the ports are assumed to count up.
+func classifyNATSamples(samples []netip.AddrPort, mappingVaries opt.Bool, inOrder bool) (natType disco.NATType, base netip.AddrPort, delta int16) {
 	var valid []netip.AddrPort
 	for _, s := range samples {
 		if s.IsValid() && s.Addr().Is4() && s.Port() != 0 {
@@ -222,6 +232,17 @@ func classifyNATSamples(samples []netip.AddrPort, mappingVaries opt.Bool) (natTy
 	}
 	if maxGap > 0 && maxGap <= 16 {
 		avgStep := max(sumGap/(len(sorted)-1), 1)
+		if inOrder {
+			latest := netip.AddrPortFrom(firstIP, uniquePorts[len(uniquePorts)-1])
+			if slices.Equal(uniquePorts, sorted) {
+				return disco.NATLinearSymmetric, latest, int16(avgStep)
+			}
+			slices.Reverse(sorted)
+			if slices.Equal(uniquePorts, sorted) {
+				return disco.NATLinearSymmetric, latest, -int16(avgStep)
+			}
+			return disco.NATRandomSymmetric, latest, 0
+		}
 		// Use the highest observed port as the latest base for forward prediction.
 		latest := netip.AddrPortFrom(firstIP, sorted[len(sorted)-1])
 		return disco.NATLinearSymmetric, latest, int16(avgStep)
@@ -255,7 +276,7 @@ type punchManager struct {
 	mu              syncs.Mutex
 	byPeer          map[key.NodePublic]*punchSession
 	byID            map[[8]byte]*punchSession
-	natCache        natProfile
+	natCache        natProfile // last successful classification; see getLocalNATProfile
 	firewallBlocked time.Time
 	testNATOverride *natProfile // non-nil only in unit tests
 }
@@ -283,9 +304,11 @@ func (pm *punchManager) close() {
 	}
 }
 
+// invalidateNATCache makes the next getLocalNATProfile classify the NAT again.
+// The old result is kept in case that fails.
 func (pm *punchManager) invalidateNATCache() {
 	pm.mu.Lock()
-	pm.natCache = natProfile{}
+	pm.natCache.updatedAt = time.Time{}
 	pm.mu.Unlock()
 }
 
@@ -316,7 +339,8 @@ func (pm *punchManager) markFirewallBlocked() {
 
 // getLocalNATProfile determines our 3-level IPv4 NAT classification using
 // the latest netcheck report, falling back to a quick multi-STUN probe only
-// when the DERP map had fewer than 2 STUN servers.
+// when the DERP map had fewer than 2 STUN servers. If that is inconclusive
+// too, it reuses the last classification made behind the same public IP.
 func (pm *punchManager) getLocalNATProfile(ctx context.Context) natProfile {
 	pm.mu.Lock()
 	if pm.testNATOverride != nil {
@@ -324,14 +348,31 @@ func (pm *punchManager) getLocalNATProfile(ctx context.Context) natProfile {
 		pm.mu.Unlock()
 		return p
 	}
-	if pm.natCache.natType != disco.NATUnknown && time.Since(pm.natCache.updatedAt) < punchNATCacheTTL {
-		p := pm.natCache
-		pm.mu.Unlock()
-		return p
-	}
+	last := pm.natCache
 	pm.mu.Unlock()
 
 	rep := pm.c.lastNetCheckReport.Load()
+	// pconn4Addr is the public address of pconn4, which is where the Cone side
+	// sprays from and listens. It can change while the NAT type stays the same.
+	var pconn4Addr netip.AddrPort
+	if rep != nil && rep.GlobalV4.IsValid() && rep.GlobalV4.Addr().Is4() {
+		pconn4Addr = rep.GlobalV4
+	}
+
+	switch last.natType {
+	case disco.NATUnknown:
+	case disco.NATLinearSymmetric:
+		// Always measure again: a busy NAT moves past the predicted ports
+		// within a second or so.
+	default:
+		if time.Since(last.updatedAt) < punchNATCacheTTL {
+			if last.natType == disco.NATCone && pconn4Addr.IsValid() {
+				last.publicAddr = pconn4Addr
+			}
+			return last
+		}
+	}
+
 	var samples []netip.AddrPort
 	var mappingVaries opt.Bool
 	var derpPubIP netip.Addr
@@ -353,7 +394,9 @@ func (pm *punchManager) getLocalNATProfile(ctx context.Context) natProfile {
 		}
 	}
 
-	natType, base, delta := classifyNATSamples(samples, mappingVaries)
+	// GlobalV4Sequence is in order of arrival, which depends on the latency of
+	// each region and not only on when the NAT allocated the port.
+	natType, base, delta := classifyNATSamples(samples, mappingVaries, false)
 
 	// If DERPMap only had 1 STUN server (MappingVariesByDestIP is blank),
 	// probe fallback STUN servers from a single temporary UDP socket so single-DERP
@@ -361,19 +404,27 @@ func (pm *punchManager) getLocalNATProfile(ctx context.Context) natProfile {
 	if natType == disco.NATUnknown {
 		extra := pm.probeFallbackSTUN(ctx, derpPubIP)
 		if len(extra) >= 2 {
-			natType, base, delta = classifyNATSamples(extra, "")
+			natType, base, delta = classifyNATSamples(extra, "", true)
 		} else if len(extra) == 1 && !base.IsValid() {
 			base = extra[0]
 		}
 	}
 
-	// Always prefer the real pconn4 STUN address as base when Cone, since
-	// Cone-side spraying & listening happens on pconn4.
-	if natType == disco.NATCone && rep != nil && rep.GlobalV4.IsValid() && rep.GlobalV4.Addr().Is4() {
-		base = rep.GlobalV4
+	if pconn4Addr.IsValid() && (natType == disco.NATCone || !base.IsValid()) {
+		base = pconn4Addr
 	}
-	if !base.IsValid() && rep != nil && rep.GlobalV4.IsValid() && rep.GlobalV4.Addr().Is4() {
-		base = rep.GlobalV4
+
+	if natType == disco.NATUnknown && last.natType != disco.NATUnknown &&
+		pconn4Addr.IsValid() && pconn4Addr.Addr() == last.publicAddr.Addr() {
+		// Still behind the same NAT as far as we can tell. Reporting Unknown
+		// would make both sides punch as if this were RandomSymmetric, which
+		// can't work if it is Cone. Don't cache this, so that the next attempt
+		// tries to classify again.
+		natType = last.natType
+		if natType == disco.NATLinearSymmetric {
+			natType = disco.NATRandomSymmetric // no recent port to predict from
+		}
+		return natProfile{natType: natType, publicAddr: pconn4Addr, updatedAt: time.Now()}
 	}
 
 	prof := natProfile{
@@ -574,9 +625,20 @@ func (pm *punchManager) handlePunchOffer(ep *endpoint, peerDisco key.DiscoPublic
 		return
 	}
 
+	now := mono.Now()
 	ep.mu.Lock()
 	derpAddr := ep.derpAddr
-	alreadyDirect := ep.bestAddr.isDirect() && mono.Now().Before(ep.trustBestAddrUntil)
+	alreadyDirect := ep.bestAddr.isDirect() && now.Before(ep.trustBestAddrUntil)
+	if alreadyDirect && !m.IsReply && now.Sub(ep.bestAddrAt) >= punchOfferRaceWindow {
+		// The peer has lost the path that we still trust, typically because
+		// it rebound its sockets. Ignoring the offer would cost the peer a
+		// full enhancedPunchCooldown, and until our trust expires we'd keep
+		// sending into a dead NAT mapping. Stop trusting the path, so that
+		// traffic is mirrored over DERP, but keep bestAddr: if the path does
+		// still work, the next pong restores it.
+		ep.trustBestAddrUntil = 0
+		alreadyDirect = false
+	}
 	ep.mu.Unlock()
 	if alreadyDirect {
 		return
@@ -738,14 +800,11 @@ func (pm *punchManager) runSession(s *punchSession) {
 		pm.coneSprayPorts(s, sharedKey, birthdayPorts(s.remoteAddr.Port(), enhancedPunchProbes()), enhancedPunchBirthdayWait)
 
 	case local == disco.NATLinearSymmetric && remote == disco.NATCone:
-		// Stage 1: LinearSymmetricPunchToCone
-		pm.symmetricPunchToTarget(s, sharedKey, min(defaultLinearPunchSockets, s.numSockets), []uint16{s.remoteAddr.Port()}, enhancedPunchLinearWait)
-		if s.won.Load() || s.ctx.Err() != nil {
-			return
-		}
-		// Stage 2: escalate to RandomSymmetricPunchToCone (birthday attack, 150 sockets)
-		pm.c.logf("magicsock: enhanced-punch: id=%x escalating LinearToCone->RandomToCone (sockets=%d)", s.id[:4], s.numSockets)
-		pm.symmetricPunchToTarget(s, sharedKey, s.numSockets, []uint16{s.remoteAddr.Port()}, enhancedPunchBirthdayWait)
+		// The Cone side sprays the predicted ports first and then moves on to
+		// the birthday attack by itself. Open all sockets right away instead of
+		// following it in two stages: that serves both, and doesn't cost
+		// enhancedPunchLinearWait whenever the prediction is off.
+		pm.symmetricPunchToTarget(s, sharedKey, s.numSockets, []uint16{s.remoteAddr.Port()}, enhancedPunchLinearWait+enhancedPunchBirthdayWait)
 
 	case local == disco.NATRandomSymmetric && remote == disco.NATCone:
 		// RandomSymmetricPunchToCone (150-socket birthday attack)
@@ -1185,6 +1244,7 @@ func (pm *punchManager) promoteDirectEndpointLocked(ep *endpoint, remote netip.A
 	ep.bestAddrAt = now
 	ep.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 	ep.firstDirectFailAt = 0
+	ep.lastEnhancedPunch = 0 // the cooldown only paces failed attempts
 
 	// Fire a regular disco.Ping so RTT, MTU, and heartbeat state converge cleanly.
 	ep.startDiscoPingLocked(ea, now, pingDiscovery, 0, nil)
@@ -1244,9 +1304,14 @@ func (pm *punchManager) sealPunchPacket(sharedKey key.DiscoShared, m disco.Messa
 }
 
 // predictedPorts generates a focused window of ports around base + delta for
-// LinearSymmetric NAT traversal.
+// LinearSymmetric NAT traversal. The window extends forward ports in the
+// direction of delta and back ports against it.
 func predictedPorts(base uint16, delta int16, back, forward int) []uint16 {
 	center := int(base) + int(delta)
+	dir := 1
+	if delta < 0 {
+		dir = -1
+	}
 	out := make([]uint16, 0, back+forward+1)
 	seen := make(map[uint16]bool, back+forward+1)
 	add := func(p int) {
@@ -1266,10 +1331,10 @@ func predictedPorts(base uint16, delta int16, back, forward int) []uint16 {
 	add(center)
 	for step := 1; step <= max(back, forward); step++ {
 		if step <= forward {
-			add(center + step)
+			add(center + dir*step)
 		}
 		if step <= back {
-			add(center - step)
+			add(center - dir*step)
 		}
 	}
 	return out
@@ -1328,8 +1393,8 @@ func diagonalLinearPorts(base uint16, step int16, count, halfBand int) []uint16 
 		maxPort = 65535
 		span    = maxPort - minPort + 1
 	)
-	s := int(step)
-	if s <= 0 {
+	s := int(step) // negative if the peer's NAT counts down
+	if s == 0 {
 		s = 1
 	}
 	out := make([]uint16, 0, count)
@@ -1455,6 +1520,7 @@ func (de *endpoint) adoptPunchConn(conn nettype.PacketConn, remote netip.AddrPor
 	de.bestAddrAt = now
 	de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 	de.firstDirectFailAt = 0
+	de.lastEnhancedPunch = 0 // the cooldown only paces failed attempts
 
 	// Fire a regular disco.Ping through the adopted socket to confirm RTT and
 	// engage standard heartbeat keepalives.

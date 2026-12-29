@@ -705,7 +705,7 @@ type PunchOffer struct {
 	NATType    NATType
 	Stage      uint8          // 1 = linear prediction, 2 = birthday attack
 	IsReply    bool           // false = initial offer, true = accepted reply
-	PortDelta  int16          // observed port step for NATLinearSymmetric
+	PortDelta  int16          // observed port step for NATLinearSymmetric; negative if ports count down
 	NumSockets uint16         // socket count proposed by symmetric side
 	PublicAddr netip.AddrPort // sender's STUN-observed public IPv4 endpoint
 }

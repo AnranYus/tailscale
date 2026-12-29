@@ -10,14 +10,18 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"tailscale.com/disco"
+	"tailscale.com/envknob"
+	"tailscale.com/net/netcheck"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/nettype"
@@ -91,7 +95,7 @@ func TestClassifyNATSamples(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotType, _, gotDelta := classifyNATSamples(tt.samples, tt.mappingVaries)
+			gotType, _, gotDelta := classifyNATSamples(tt.samples, tt.mappingVaries, false)
 			if gotType != tt.wantType {
 				t.Errorf("natType = %v, want %v", gotType, tt.wantType)
 			}
@@ -169,6 +173,8 @@ type simNATRouter struct {
 	nextPort uint16
 	poolLo   uint16
 	poolHi   uint16
+
+	localPorts uint16 // number of local ports handed out by ListenPacket
 
 	// localPort -> socket
 	sockets map[uint16]*simUDPConn
@@ -321,10 +327,10 @@ func (r *simNATRouter) ListenPacket(ctx context.Context, network, address string
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	port := uint16(40000 + len(r.sockets))
-	for r.sockets[port] != nil {
-		port++
-	}
+	// Never hand out a local port twice: a new socket on the port of a closed
+	// one would inherit its NAT mappings.
+	port := 40000 + r.localPorts
+	r.localPorts++
 	c := &simUDPConn{
 		router:    r,
 		localAddr: netip.AddrPortFrom(r.lanIP, port),
@@ -436,7 +442,15 @@ func (simTimeoutErr) Temporary() bool { return true }
 
 var _ nettype.PacketConn = (*simUDPConn)(nil)
 
-func runEnhancedPunchNATScenario(t *testing.T, modeA simNATMode, natTypeA disco.NATType, stepA uint16, modeB simNATMode, natTypeB disco.NATType, stepB uint16, poolSize uint16) {
+// punchScenario is a pair of nodes that runEnhancedPunchNATScenario has
+// connected directly through their simulated NATs.
+type punchScenario struct {
+	msA, msB *magicStack
+	epA, epB *endpoint // epA is A's endpoint for peer B, and vice versa
+	sendAtoB func()    // sends one packet through the tunnel, draining both TUNs
+}
+
+func runEnhancedPunchNATScenario(t *testing.T, modeA simNATMode, natTypeA disco.NATType, stepA uint16, modeB simNATMode, natTypeB disco.NATType, stepB uint16, poolSize uint16) *punchScenario {
 	t.Helper()
 
 	tstest.Replace(t, &enhancedPunchInitialDelay, 150*time.Millisecond)
@@ -671,6 +685,29 @@ func runEnhancedPunchNATScenario(t *testing.T, modeA simNATMode, natTypeA disco.
 	if !gotDirectA || !gotDirectB {
 		t.Fatalf("expected direct IPv4 WireGuard packets after punch handover: gotDirectA=%v gotDirectB=%v", gotDirectA, gotDirectB)
 	}
+
+	epA, okA := msA.conn.peerMap.endpointForNodeKey(msB.privateKey.Public())
+	epB, okB := msB.conn.peerMap.endpointForNodeKey(msA.privateKey.Public())
+	if !okA || !okB {
+		t.Fatalf("missing endpoints: okA=%v okB=%v", okA, okB)
+	}
+	return &punchScenario{
+		msA: msA,
+		msB: msB,
+		epA: epA,
+		epB: epB,
+		sendAtoB: func() {
+			msA.tun.Outbound <- sendPingPacket(ipA, ipB)
+			for {
+				select {
+				case <-msA.tun.Inbound:
+				case <-msB.tun.Inbound:
+				default:
+					return
+				}
+			}
+		},
+	}
 }
 
 func TestEnhancedPunchRandomSymmetricToPortRestrictedCone(t *testing.T) {
@@ -688,4 +725,297 @@ func TestEnhancedPunchBothLinearSymmetric(t *testing.T) {
 func TestEnhancedPunchBothPBASymmetric(t *testing.T) {
 	// Simulates two ISP CGNAT NAT4 gateways using 512-port PBA blocks (RFC 6888).
 	runEnhancedPunchNATScenario(t, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, 512)
+}
+
+// TestEnhancedPunchRecoversAfterRebind verifies that when the symmetric side
+// rebinds, losing its adopted socket, its first offer is answered even though
+// the cone side still trusts the old path.
+func TestEnhancedPunchRecoversAfterRebind(t *testing.T) {
+	s := runEnhancedPunchNATScenario(t, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, simNATPortRestrictedCone, disco.NATCone, 1, 4096)
+
+	// Age the path. A's CallMeMaybe never lists the address that was punched, so
+	// the first one after the punch makes B drop that address, and A's next ping
+	// adds it back as an ordinary candidate. From then on the CallMeMaybe that A
+	// sends when it rebinds no longer makes B give up the old path.
+	s.epB.mu.Lock()
+	oldAddrB := s.epB.bestAddr.epAddr
+	delete(s.epB.isCallMeMaybeEP, oldAddrB.ap)
+	s.epB.mu.Unlock()
+
+	s.msA.conn.Rebind()
+
+	// B last heard from A a heartbeat ago and, left to itself, would go on
+	// trusting the old path for longer than this test runs. Also pretend that
+	// it initiated a punch recently, to check that success clears that.
+	s.epB.mu.Lock()
+	s.epB.bestAddrAt = mono.Now().Add(-heartbeatInterval)
+	s.epB.trustBestAddrUntil = mono.Now().Add(time.Hour)
+	s.epB.lastEnhancedPunch = mono.Now()
+	s.epB.mu.Unlock()
+
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		s.sendAtoB()
+		s.epA.mu.Lock()
+		directA := s.epA.bestAddr.isDirect() // Rebind cleared it
+		s.epA.mu.Unlock()
+		s.epB.mu.Lock()
+		addrB := s.epB.bestAddr
+		s.epB.mu.Unlock()
+		if !directA || !addrB.isDirect() || addrB.epAddr == oldAddrB {
+			return fmt.Errorf("not direct over a new path yet: directA=%v addrB=%v (old %v)", directA, addrB.epAddr, oldAddrB)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, ep := range map[string]*endpoint{"A": s.epA, "B": s.epB} {
+		ep.mu.Lock()
+		last := ep.lastEnhancedPunch
+		ep.mu.Unlock()
+		if !last.IsZero() {
+			t.Errorf("node %s: cooldown still running after a successful punch", name)
+		}
+	}
+}
+
+// TestPunchOfferKeepsFreshDirectPath verifies that an offer that crossed with
+// the path coming up doesn't tear that path down again.
+func TestPunchOfferKeepsFreshDirectPath(t *testing.T) {
+	s := runEnhancedPunchNATScenario(t, simNATRandomSymmetric, disco.NATRandomSymmetric, 0, simNATPortRestrictedCone, disco.NATCone, 1, 4096)
+
+	now := mono.Now()
+	trustUntil := now.Add(time.Hour)
+	s.epB.mu.Lock()
+	addr := s.epB.bestAddr.epAddr
+	s.epB.bestAddrAt = now
+	s.epB.trustBestAddrUntil = trustUntil
+	s.epB.mu.Unlock()
+
+	pm := s.msB.conn.punchMgr
+	id := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	pm.handlePunchOffer(s.epB, s.msA.conn.DiscoPublicKey(), &disco.PunchOffer{
+		PunchID:    id,
+		NATType:    disco.NATRandomSymmetric,
+		Stage:      2,
+		NumSockets: 150,
+		PublicAddr: netip.MustParseAddrPort("203.0.113.10:30000"),
+	})
+
+	pm.mu.Lock()
+	_, started := pm.byID[id]
+	pm.mu.Unlock()
+	if started {
+		t.Error("offer started a punch session despite a fresh direct path")
+	}
+	s.epB.mu.Lock()
+	defer s.epB.mu.Unlock()
+	if s.epB.bestAddr.epAddr != addr || s.epB.trustBestAddrUntil.Before(now) {
+		t.Errorf("fresh path no longer trusted: addr %v (was %v), trusted until %v", s.epB.bestAddr.epAddr, addr, s.epB.trustBestAddrUntil)
+	}
+}
+
+func TestClassifyNATSamplesInOrder(t *testing.T) {
+	addrs := func(ports ...uint16) (ret []netip.AddrPort) {
+		for _, p := range ports {
+			ret = append(ret, netip.AddrPortFrom(netip.MustParseAddr("221.232.8.18"), p))
+		}
+		return ret
+	}
+	tests := []struct {
+		name      string
+		ports     []uint16
+		wantType  disco.NATType
+		wantBase  uint16
+		wantDelta int16
+	}{
+		{"up", []uint16{18577, 18578, 18580}, disco.NATLinearSymmetric, 18580, 1},
+		{"down", []uint16{40932, 40927, 40921}, disco.NATLinearSymmetric, 40921, -5},
+		{"down_two_samples", []uint16{41777, 41770}, disco.NATLinearSymmetric, 41770, -7},
+		{"repeated_port", []uint16{40932, 40932, 40927}, disco.NATLinearSymmetric, 40927, -5},
+		{"no_direction", []uint16{40927, 40932, 40921}, disco.NATRandomSymmetric, 40921, 0},
+		{"two_counters", []uint16{17819, 41560, 17838}, disco.NATRandomSymmetric, 17838, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotType, gotBase, gotDelta := classifyNATSamples(addrs(tt.ports...), "", true)
+			if gotType != tt.wantType || gotBase.Port() != tt.wantBase || gotDelta != tt.wantDelta {
+				t.Errorf("got %v base=%v delta=%d; want %v base=%v delta=%d",
+					gotType, gotBase.Port(), gotDelta, tt.wantType, tt.wantBase, tt.wantDelta)
+			}
+		})
+	}
+}
+
+// TestPortPredictionFollowsDirection verifies that the ports that a NAT hands
+// out next are among the predicted ones, whether it counts up or down.
+func TestPortPredictionFollowsDirection(t *testing.T) {
+	const base = 40921
+	for _, delta := range []int16{5, -5} {
+		pred := predictedPorts(base, delta, 16, 128)
+		if want := uint16(base + int(delta)); pred[0] != want {
+			t.Errorf("delta %d: first predicted port = %d; want %d", delta, pred[0], want)
+		}
+		for n := 1; n <= 25; n++ {
+			if port := uint16(base + n*int(delta)); !slices.Contains(pred, port) {
+				t.Errorf("delta %d: allocation #%d (port %d) not predicted", delta, n, port)
+			}
+		}
+
+		// With a band of 0 the diagonal is exact.
+		for k, port := range diagonalLinearPorts(base, delta, 50, 0) {
+			if want := uint16(base + (k+1)*int(delta)); port != want {
+				t.Fatalf("delta %d: diagonal port #%d = %d; want %d", delta, k, port, want)
+			}
+		}
+	}
+}
+
+func TestLocalNATProfileReuse(t *testing.T) {
+	// There is no fallback STUN in tests, so with a report from just one region
+	// the NAT can't be classified and getLocalNATProfile has to use its cache.
+	const (
+		addr      = "27.17.149.77:53180"
+		movedAddr = "27.17.149.77:51498" // same public IP
+		otherAddr = "66.93.176.2:51498"
+	)
+	fresh, stale := time.Now(), time.Now().Add(-2*punchNATCacheTTL)
+	tests := []struct {
+		name     string
+		cached   natProfile
+		rebind   bool   // call invalidateNATCache first
+		reported string // GlobalV4 in the netcheck report, or empty for no report
+		wantType disco.NATType
+		wantAddr string
+	}{
+		{
+			name:     "fresh_cone_follows_port",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			reported: movedAddr,
+			wantType: disco.NATCone,
+			wantAddr: movedAddr,
+		},
+		{
+			name:     "fresh_random_keeps_addr",
+			cached:   natProfile{natType: disco.NATRandomSymmetric, updatedAt: fresh},
+			reported: movedAddr,
+			wantType: disco.NATRandomSymmetric,
+			wantAddr: addr,
+		},
+		{
+			name:     "cone_after_rebind",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			rebind:   true,
+			reported: movedAddr,
+			wantType: disco.NATCone,
+			wantAddr: movedAddr,
+		},
+		{
+			name:     "cone_after_ttl",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: stale},
+			reported: addr,
+			wantType: disco.NATCone,
+			wantAddr: addr,
+		},
+		{
+			name:     "linear_is_never_fresh",
+			cached:   natProfile{natType: disco.NATLinearSymmetric, portDelta: -5, updatedAt: fresh},
+			reported: movedAddr,
+			wantType: disco.NATRandomSymmetric,
+			wantAddr: movedAddr,
+		},
+		{
+			name:     "other_public_ip",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			rebind:   true,
+			reported: otherAddr,
+			wantType: disco.NATUnknown,
+			wantAddr: otherAddr,
+		},
+		{
+			name:     "never_classified",
+			reported: addr,
+			wantType: disco.NATUnknown,
+			wantAddr: addr,
+		},
+		{
+			name:     "no_report",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			rebind:   true,
+			wantType: disco.NATUnknown,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newConn(t.Logf)
+			if tt.reported != "" {
+				c.lastNetCheckReport.Store(&netcheck.Report{
+					GlobalV4:        netip.MustParseAddrPort(tt.reported),
+					RegionV4Latency: map[tailcfg.DERPRegionID]time.Duration{1: time.Millisecond},
+				})
+			}
+			pm := c.punchMgr
+			if tt.cached.natType != disco.NATUnknown {
+				tt.cached.publicAddr = netip.MustParseAddrPort(addr)
+				pm.natCache = tt.cached
+			}
+			if tt.rebind {
+				pm.invalidateNATCache()
+			}
+			// The second call checks that a reused result isn't mistaken for a
+			// new classification.
+			for i := range 2 {
+				got := pm.getLocalNATProfile(t.Context())
+				var wantAddr netip.AddrPort
+				if tt.wantAddr != "" {
+					wantAddr = netip.MustParseAddrPort(tt.wantAddr)
+				}
+				if got.natType != tt.wantType || got.publicAddr != wantAddr || got.portDelta != 0 {
+					t.Errorf("call %d: got %v %v delta=%d; want %v %v delta=0", i, got.natType, got.publicAddr, got.portDelta, tt.wantType, wantAddr)
+				}
+			}
+			if got := pm.natCache.updatedAt; !tt.rebind && got != tt.cached.updatedAt || tt.rebind && !got.IsZero() {
+				t.Errorf("reusing the cached profile changed its age to %v", got)
+			}
+		})
+	}
+}
+
+// TestFallbackSTUNFindsDirection verifies that probing the fallback STUN
+// servers through a NAT that counts up or down yields the direction, and the
+// most recently allocated port as the base to predict from.
+func TestFallbackSTUNFindsDirection(t *testing.T) {
+	const knob = "TS_ENHANCED_PUNCH_STUN_SERVERS"
+	envknob.Setenv(knob, "198.51.100.1:3478,198.51.100.2:3478,198.51.100.3:3478")
+	t.Cleanup(func() { envknob.Setenv(knob, "") })
+
+	for _, step := range []int16{5, -5} {
+		t.Run(fmt.Sprintf("step_%d", step), func(t *testing.T) {
+			world := newSimWorld()
+			for _, a := range []string{"198.51.100.1:3478", "198.51.100.2:3478", "198.51.100.3:3478"} {
+				world.stunAddrs[netip.MustParseAddrPort(a)] = true
+			}
+			nat := &simNATRouter{
+				pubIP:    netip.MustParseAddr("203.0.113.10"),
+				lanIP:    netip.MustParseAddr("10.172.17.201"),
+				mode:     simNATLinearSymmetric,
+				step:     uint16(step), // wraps around if negative
+				nextPort: 30000,
+			}
+			world.addRouter(nat)
+
+			c := newConn(t.Logf)
+			c.testOnlyPacketListener = nat
+			c.lastNetCheckReport.Store(&netcheck.Report{
+				GlobalV4:        netip.AddrPortFrom(nat.pubIP, 25225),
+				RegionV4Latency: map[tailcfg.DERPRegionID]time.Duration{1: time.Millisecond},
+			})
+
+			got := c.punchMgr.getLocalNATProfile(t.Context())
+			want := netip.AddrPortFrom(nat.pubIP, uint16(30000+2*int(step)))
+			if got.natType != disco.NATLinearSymmetric || got.portDelta != step || got.publicAddr != want {
+				t.Errorf("got %v %v delta=%d; want %v %v delta=%d", got.natType, got.publicAddr, got.portDelta, disco.NATLinearSymmetric, want, step)
+			}
+		})
+	}
 }

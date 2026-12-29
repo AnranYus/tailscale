@@ -6,6 +6,7 @@ package netmon
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -136,6 +137,16 @@ func isInterestingInterface(iface string) bool {
 	switch baseName {
 	case "llw", "awdl", "ipsec", "gif", "XHC", "anpi", "lo", "utun":
 		return false
+	case "vmenet":
+		// Host side of a vmnet.framework virtual machine NIC.
+		return false
+	case "bridge":
+		// macOS numbers the bridges it creates for vmnet.framework (virtual
+		// machines, containers) and Internet Sharing from 100 up. They come
+		// and go with the VMs behind them and never carry our own uplink.
+		// Lower numbers, notably bridge0 (Thunderbolt Bridge), can.
+		n, err := strconv.Atoi(iface[len(baseName):])
+		return err != nil || n < 100
 	}
 	return true
 }
