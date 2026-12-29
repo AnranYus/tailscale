@@ -10,11 +10,14 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"tailscale.com/disco"
+	"tailscale.com/envknob"
+	"tailscale.com/net/netcheck"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest"
@@ -92,7 +95,7 @@ func TestClassifyNATSamples(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotType, _, gotDelta := classifyNATSamples(tt.samples, tt.mappingVaries)
+			gotType, _, gotDelta := classifyNATSamples(tt.samples, tt.mappingVaries, false)
 			if gotType != tt.wantType {
 				t.Errorf("natType = %v, want %v", gotType, tt.wantType)
 			}
@@ -809,5 +812,210 @@ func TestPunchOfferKeepsFreshDirectPath(t *testing.T) {
 	defer s.epB.mu.Unlock()
 	if s.epB.bestAddr.epAddr != addr || s.epB.trustBestAddrUntil.Before(now) {
 		t.Errorf("fresh path no longer trusted: addr %v (was %v), trusted until %v", s.epB.bestAddr.epAddr, addr, s.epB.trustBestAddrUntil)
+	}
+}
+
+func TestClassifyNATSamplesInOrder(t *testing.T) {
+	addrs := func(ports ...uint16) (ret []netip.AddrPort) {
+		for _, p := range ports {
+			ret = append(ret, netip.AddrPortFrom(netip.MustParseAddr("221.232.8.18"), p))
+		}
+		return ret
+	}
+	tests := []struct {
+		name      string
+		ports     []uint16
+		wantType  disco.NATType
+		wantBase  uint16
+		wantDelta int16
+	}{
+		{"up", []uint16{18577, 18578, 18580}, disco.NATLinearSymmetric, 18580, 1},
+		{"down", []uint16{40932, 40927, 40921}, disco.NATLinearSymmetric, 40921, -5},
+		{"down_two_samples", []uint16{41777, 41770}, disco.NATLinearSymmetric, 41770, -7},
+		{"repeated_port", []uint16{40932, 40932, 40927}, disco.NATLinearSymmetric, 40927, -5},
+		{"no_direction", []uint16{40927, 40932, 40921}, disco.NATRandomSymmetric, 40921, 0},
+		{"two_counters", []uint16{17819, 41560, 17838}, disco.NATRandomSymmetric, 17838, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotType, gotBase, gotDelta := classifyNATSamples(addrs(tt.ports...), "", true)
+			if gotType != tt.wantType || gotBase.Port() != tt.wantBase || gotDelta != tt.wantDelta {
+				t.Errorf("got %v base=%v delta=%d; want %v base=%v delta=%d",
+					gotType, gotBase.Port(), gotDelta, tt.wantType, tt.wantBase, tt.wantDelta)
+			}
+		})
+	}
+}
+
+// TestPortPredictionFollowsDirection verifies that the ports that a NAT hands
+// out next are among the predicted ones, whether it counts up or down.
+func TestPortPredictionFollowsDirection(t *testing.T) {
+	const base = 40921
+	for _, delta := range []int16{5, -5} {
+		pred := predictedPorts(base, delta, 16, 128)
+		if want := uint16(base + int(delta)); pred[0] != want {
+			t.Errorf("delta %d: first predicted port = %d; want %d", delta, pred[0], want)
+		}
+		for n := 1; n <= 25; n++ {
+			if port := uint16(base + n*int(delta)); !slices.Contains(pred, port) {
+				t.Errorf("delta %d: allocation #%d (port %d) not predicted", delta, n, port)
+			}
+		}
+
+		// With a band of 0 the diagonal is exact.
+		for k, port := range diagonalLinearPorts(base, delta, 50, 0) {
+			if want := uint16(base + (k+1)*int(delta)); port != want {
+				t.Fatalf("delta %d: diagonal port #%d = %d; want %d", delta, k, port, want)
+			}
+		}
+	}
+}
+
+func TestLocalNATProfileReuse(t *testing.T) {
+	// There is no fallback STUN in tests, so with a report from just one region
+	// the NAT can't be classified and getLocalNATProfile has to use its cache.
+	const (
+		addr      = "27.17.149.77:53180"
+		movedAddr = "27.17.149.77:51498" // same public IP
+		otherAddr = "66.93.176.2:51498"
+	)
+	fresh, stale := time.Now(), time.Now().Add(-2*punchNATCacheTTL)
+	tests := []struct {
+		name     string
+		cached   natProfile
+		rebind   bool   // call invalidateNATCache first
+		reported string // GlobalV4 in the netcheck report, or empty for no report
+		wantType disco.NATType
+		wantAddr string
+	}{
+		{
+			name:     "fresh_cone_follows_port",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			reported: movedAddr,
+			wantType: disco.NATCone,
+			wantAddr: movedAddr,
+		},
+		{
+			name:     "fresh_random_keeps_addr",
+			cached:   natProfile{natType: disco.NATRandomSymmetric, updatedAt: fresh},
+			reported: movedAddr,
+			wantType: disco.NATRandomSymmetric,
+			wantAddr: addr,
+		},
+		{
+			name:     "cone_after_rebind",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			rebind:   true,
+			reported: movedAddr,
+			wantType: disco.NATCone,
+			wantAddr: movedAddr,
+		},
+		{
+			name:     "cone_after_ttl",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: stale},
+			reported: addr,
+			wantType: disco.NATCone,
+			wantAddr: addr,
+		},
+		{
+			name:     "linear_is_never_fresh",
+			cached:   natProfile{natType: disco.NATLinearSymmetric, portDelta: -5, updatedAt: fresh},
+			reported: movedAddr,
+			wantType: disco.NATRandomSymmetric,
+			wantAddr: movedAddr,
+		},
+		{
+			name:     "other_public_ip",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			rebind:   true,
+			reported: otherAddr,
+			wantType: disco.NATUnknown,
+			wantAddr: otherAddr,
+		},
+		{
+			name:     "never_classified",
+			reported: addr,
+			wantType: disco.NATUnknown,
+			wantAddr: addr,
+		},
+		{
+			name:     "no_report",
+			cached:   natProfile{natType: disco.NATCone, updatedAt: fresh},
+			rebind:   true,
+			wantType: disco.NATUnknown,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newConn(t.Logf)
+			if tt.reported != "" {
+				c.lastNetCheckReport.Store(&netcheck.Report{
+					GlobalV4:        netip.MustParseAddrPort(tt.reported),
+					RegionV4Latency: map[tailcfg.DERPRegionID]time.Duration{1: time.Millisecond},
+				})
+			}
+			pm := c.punchMgr
+			if tt.cached.natType != disco.NATUnknown {
+				tt.cached.publicAddr = netip.MustParseAddrPort(addr)
+				pm.natCache = tt.cached
+			}
+			if tt.rebind {
+				pm.invalidateNATCache()
+			}
+			// The second call checks that a reused result isn't mistaken for a
+			// new classification.
+			for i := range 2 {
+				got := pm.getLocalNATProfile(t.Context())
+				var wantAddr netip.AddrPort
+				if tt.wantAddr != "" {
+					wantAddr = netip.MustParseAddrPort(tt.wantAddr)
+				}
+				if got.natType != tt.wantType || got.publicAddr != wantAddr || got.portDelta != 0 {
+					t.Errorf("call %d: got %v %v delta=%d; want %v %v delta=0", i, got.natType, got.publicAddr, got.portDelta, tt.wantType, wantAddr)
+				}
+			}
+			if got := pm.natCache.updatedAt; !tt.rebind && got != tt.cached.updatedAt || tt.rebind && !got.IsZero() {
+				t.Errorf("reusing the cached profile changed its age to %v", got)
+			}
+		})
+	}
+}
+
+// TestFallbackSTUNFindsDirection verifies that probing the fallback STUN
+// servers through a NAT that counts up or down yields the direction, and the
+// most recently allocated port as the base to predict from.
+func TestFallbackSTUNFindsDirection(t *testing.T) {
+	const knob = "TS_ENHANCED_PUNCH_STUN_SERVERS"
+	envknob.Setenv(knob, "198.51.100.1:3478,198.51.100.2:3478,198.51.100.3:3478")
+	t.Cleanup(func() { envknob.Setenv(knob, "") })
+
+	for _, step := range []int16{5, -5} {
+		t.Run(fmt.Sprintf("step_%d", step), func(t *testing.T) {
+			world := newSimWorld()
+			for _, a := range []string{"198.51.100.1:3478", "198.51.100.2:3478", "198.51.100.3:3478"} {
+				world.stunAddrs[netip.MustParseAddrPort(a)] = true
+			}
+			nat := &simNATRouter{
+				pubIP:    netip.MustParseAddr("203.0.113.10"),
+				lanIP:    netip.MustParseAddr("10.172.17.201"),
+				mode:     simNATLinearSymmetric,
+				step:     uint16(step), // wraps around if negative
+				nextPort: 30000,
+			}
+			world.addRouter(nat)
+
+			c := newConn(t.Logf)
+			c.testOnlyPacketListener = nat
+			c.lastNetCheckReport.Store(&netcheck.Report{
+				GlobalV4:        netip.AddrPortFrom(nat.pubIP, 25225),
+				RegionV4Latency: map[tailcfg.DERPRegionID]time.Duration{1: time.Millisecond},
+			})
+
+			got := c.punchMgr.getLocalNATProfile(t.Context())
+			want := netip.AddrPortFrom(nat.pubIP, uint16(30000+2*int(step)))
+			if got.natType != disco.NATLinearSymmetric || got.portDelta != step || got.publicAddr != want {
+				t.Errorf("got %v %v delta=%d; want %v %v delta=%d", got.natType, got.publicAddr, got.portDelta, disco.NATLinearSymmetric, want, step)
+			}
+		})
 	}
 }
