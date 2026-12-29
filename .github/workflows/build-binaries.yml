@@ -1,0 +1,76 @@
+# Builds the tailscale and tailscaled binaries of this fork. Each run keeps one
+# artifact per platform, with a tarball and its SHA-256 checksum.
+name: build-binaries
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - "AnranYus/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: arm64
+            runner: macos-15
+            cgo: "1"
+          # Static and stripped, for OpenWrt.
+          - goos: linux
+            goarch: amd64
+            runner: ubuntu-24.04
+            cgo: "0"
+            flags: --strip
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: ${{ matrix.cgo }}
+      BUILD_FLAGS: ${{ matrix.flags }}
+      TS_USE_TOOLCHAIN: "1"
+    steps:
+      - name: Check out
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0 # the version number counts commits
+          persist-credentials: false
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(./build_dist.sh shellvars)"
+          dir="tailscale-${VERSION_LONG}-${GOOS}-${GOARCH}"
+          mkdir -p "dist/${dir}"
+          for cmd in tailscale tailscaled; do
+            # shellcheck disable=SC2086 # BUILD_FLAGS may be empty
+            ./build_dist.sh ${BUILD_FLAGS} -o "dist/${dir}/${cmd}" "./cmd/${cmd}"
+          done
+          "dist/${dir}/tailscaled" --version
+          "dist/${dir}/tailscale" version
+          cd dist
+          # Artifacts don't preserve the executable bit, so use a tarball.
+          tar -czf "${dir}.tar.gz" "${dir}"
+          shasum -a 256 "${dir}.tar.gz" | tee "${dir}.tar.gz.sha256"
+
+      - name: Upload
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: tailscale-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
